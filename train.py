@@ -296,6 +296,28 @@ class Trainer:
 
     # -- single epoch -----------------------------------------------------
 
+    @staticmethod
+    def _species_target_to_device(targets: dict, device: torch.device) -> torch.Tensor:
+        """Return the dense species target on *device*.
+
+        Handles both collate paths: the legacy dense target (key 'species') and
+        the COO path (keys 'species_rows'/'species_cols'[/'species_vals']) where
+        the dense matrix is rebuilt on the GPU. The result is identical either
+        way (same positives, same weights).
+        """
+        if 'species' in targets:
+            return targets['species'].to(device, non_blocking=True)
+        B = targets['species_batch']
+        ns = targets['species_n']
+        rows = targets['species_rows'].to(device, non_blocking=True)
+        cols = targets['species_cols'].to(device, non_blocking=True)
+        species = torch.zeros(B, ns, device=device)
+        if 'species_vals' in targets:
+            species[rows, cols] = targets['species_vals'].to(device, non_blocking=True)
+        else:
+            species[rows, cols] = 1.0
+        return species
+
     def train_epoch(self, train_loader: DataLoader) -> Dict[str, float]:
         """Run one training epoch with AMP and gradient clipping.
 
@@ -322,7 +344,7 @@ class Trainer:
             lat = inputs['lat'].to(self.device, non_blocking=True)
             lon = inputs['lon'].to(self.device, non_blocking=True)
             week = inputs['week'].to(self.device, non_blocking=True)
-            species_t = targets['species'].to(self.device, non_blocking=True)
+            species_t = self._species_target_to_device(targets, self.device)
             env_t = targets['env_features'].to(self.device, non_blocking=True)
 
             self.optimizer.zero_grad(set_to_none=True)
@@ -441,7 +463,7 @@ class Trainer:
             lat = inputs['lat'].to(self.device, non_blocking=True)
             lon = inputs['lon'].to(self.device, non_blocking=True)
             week = inputs['week'].to(self.device, non_blocking=True)
-            species_t = targets['species'].to(self.device, non_blocking=True)
+            species_t = self._species_target_to_device(targets, self.device)
             env_t = targets['env_features'].to(self.device, non_blocking=True)
 
             # Observation density (optional — present when data pipeline includes it)
@@ -1009,6 +1031,10 @@ def main():
 
     # Device
     parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cuda', 'cpu'])
+    parser.add_argument('--cpu_collate', action='store_true',
+                        help='Build the dense species target on the CPU in the '
+                             'collate fn (legacy path). Default builds it on the '
+                             'GPU from sparse coordinates, which is faster.')
     parser.add_argument('--num_workers', type=int, default=min(4, os.cpu_count() or 1),
                         help='Number of DataLoader worker processes (default: min(4, CPU cores))')
 
@@ -1253,6 +1279,7 @@ def main():
         n_species=n_species,
         jitter_std=jitter_std,
         species_freq_weights=freq_weights,
+        gpu_target_build=(device.type == 'cuda' and not args.cpu_collate),
     )
 
     # Create holdout DataLoader if regions were masked

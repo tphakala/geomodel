@@ -1421,6 +1421,61 @@ def _make_sparse_collate_fn(
     return collate_fn
 
 
+def _make_coo_collate_fn(
+    n_species: int,
+    species_freq_weights: Optional[torch.Tensor] = None,
+):
+    """Collate that returns species targets as sparse COO coordinates.
+
+    Instead of materialising the dense ``(batch, n_species)`` target on the CPU
+    in a Python loop and transferring ~``B*n_species*4`` bytes to the GPU, this
+    emits compact ``(rows, cols[, vals])`` index tensors. The dense target is
+    rebuilt on the GPU in the training/validation loop
+    (see ``Trainer._species_target_to_device``), removing the CPU collate loop
+    and the large host->device transfer. The reconstructed dense target is
+    identical (same positives, same weights).
+    """
+    _weights = species_freq_weights
+
+    def collate_fn(batch):
+        inputs_list, targets_list = zip(*batch)
+        lat = torch.stack([inp['lat'] for inp in inputs_list])
+        lon = torch.stack([inp['lon'] for inp in inputs_list])
+        week = torch.stack([inp['week'] for inp in inputs_list])
+        env = torch.stack([tgt['env_features'] for tgt in targets_list])
+
+        inp = {'lat': lat, 'lon': lon, 'week': week}
+        if 'obs_density' in inputs_list[0]:
+            inp['obs_density'] = torch.stack([i['obs_density'] for i in inputs_list])
+
+        # Gather positive coordinates without allocating a dense matrix.
+        idx_list, counts = [], []
+        for tgt in targets_list:
+            ind = tgt['species_indices']
+            if not torch.is_tensor(ind):
+                ind = torch.from_numpy(ind)
+            ind = ind.long()
+            idx_list.append(ind)
+            counts.append(ind.numel())
+        cols = torch.cat(idx_list) if idx_list else torch.empty(0, dtype=torch.long)
+        rows = torch.repeat_interleave(
+            torch.arange(len(batch), dtype=torch.long),
+            torch.tensor(counts, dtype=torch.long),
+        )
+        targets = {
+            'env_features': env,
+            'species_rows': rows,
+            'species_cols': cols,
+            'species_n': n_species,
+            'species_batch': len(batch),
+        }
+        if _weights is not None:
+            targets['species_vals'] = _weights[cols]
+        return inp, targets
+
+    return collate_fn
+
+
 def create_dataloaders(
     train_inputs: Dict[str, np.ndarray],
     train_targets: Dict[str, Any],
@@ -1432,6 +1487,7 @@ def create_dataloaders(
     n_species: int = 0,
     jitter_std: float = 0.0,
     species_freq_weights: Optional[np.ndarray] = None,
+    gpu_target_build: bool = True,
 ) -> Tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
@@ -1455,11 +1511,15 @@ def create_dataloaders(
                                   species_freq_weights=species_freq_weights)
     val_ds = BirdSpeciesDataset(val_inputs, val_targets, n_species=n_species)
 
-    # Use custom collation when species targets are sparse
+    # Use custom collation when species targets are sparse. By default emit COO
+    # coordinates and rebuild the dense target on the GPU (faster: no CPU dense
+    # build, no large host->device transfer). Set gpu_target_build=False to keep
+    # the legacy CPU dense-collate path.
     _is_sparse = train_ds.species_sparse is not None
-    train_collate = _make_sparse_collate_fn(
+    _make = _make_coo_collate_fn if gpu_target_build else _make_sparse_collate_fn
+    train_collate = _make(
         n_species, train_ds.species_freq_weights) if _is_sparse else None
-    val_collate = _make_sparse_collate_fn(n_species) if _is_sparse else None
+    val_collate = _make(n_species) if _is_sparse else None
 
     _persistent = num_workers > 0
 
