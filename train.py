@@ -1043,6 +1043,14 @@ def main():
         torch.cuda.empty_cache()
         # Use expandable segments so the allocator can release unused blocks
         os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+        # Throughput: enable TF32 matmul/conv and let cuDNN pick fast kernels.
+        # TF32 keeps FP32 dynamic range with ~10-bit mantissa — ample for this
+        # MLP and a large speedup on Ampere+/Blackwell tensor cores. AMP (FP16)
+        # is still used inside the train/val steps; this covers the FP32 ops.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision('high')
 
     # -- Autotune mode ----------------------------------------------------
     if args.autotune is not None:
