@@ -84,7 +84,14 @@ thousands of georeferenced records each.
   `train_epoch`/`validate`. Target is bit-identical to the old path (verified);
   `--cpu_collate` restores the legacy path. Result: train throughput ~10 -> ~40
   it/s (about 4x). Loss code unchanged.
-- [ ] Faster / less frequent validation (mAP over the full vocab is the per-epoch cost)
+- [x] Faster validation. Profiling found the watchlist block copied the full
+  `(B, 10422)` probs+labels to host every batch (~340 MB x 172) just to read
+  ~18 watchlist columns. Now `index_select` those columns on GPU and transfer
+  the tiny slice. Metrics bit-identical (max abs diff 0.0 across all 44).
+  Validation 36.4s -> 12.4s (2.9x); per-epoch ~76s -> ~52s on top of Tier 2.
+- [ ] (optional) GPU-resident accumulation for the remaining ~8s of per-batch
+  `.item()` syncs + full-vocab argsort in validate() — broader refactor, own PR.
+- [ ] (optional) `--val_every N` opt-in — changes early-stop granularity, own PR.
 
 ### Tier 3 - integrate and ship
 - [ ] Rebase onto current upstream main (post #18) for the soft-target / autotune infrastructure. Keep ubiquitous-species injection and frequency weighting OFF for controlled bat comparisons.
