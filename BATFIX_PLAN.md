@@ -107,3 +107,32 @@ thousands of georeferenced records each.
   its ubiquitous injection for clean bat comparisons.
 - Evaluate every experiment with `eval_bats.py` for a single comparable number,
   not by eyeballing individual points.
+
+## Session state — 2026-06-22 (resume here)
+
+Branch `retrain/bat-fix` (pushed to fork) holds the whole effort: 5 merged
+bugfix branches, the two GeoScore/checkpoint training bug fixes, the GPU
+target-build + faster-validation perf work, the `--class_loss_weight` lever,
+`eval_bats.py`, and this plan.
+
+GitHub artifacts:
+- Upstream issue #17 (bat absence): open, bat-fix results posted.
+- Upstream PR #19 (training throughput: GPU target-build + watchlist gather):
+  open, awaiting maintainer/Gemini review.
+
+Models (durable, off the gitignored working tree):
+- v1 (no class weighting), best GeoScore 0.4965.
+- v2 (`--class_loss_weight mammalia=6.0`), best GeoScore 0.5080 — shipped; better
+  bats (presence_mean 0.213 vs 0.193) and birds (anchor 0.817 vs 0.773).
+Raw GBIF, combined.parquet, and both models are archived together with a manifest
+containing the GBIF download keys (re-fetchable ~6 months).
+
+Recommended training command (current best):
+`python train.py --data_path <combined.parquet> --model_scale 0.75 --num_epochs 100 \
+  --batch_size 8192 --num_workers 16 --lr 0.001 --device cuda --class_loss_weight "mammalia=6.0"`
+
+### Next session — start here
+1. Check PR #19 review (Gemini auto-reviews; only post `/gemini review` after a fix push). Address feedback.
+2. Tier 0: implement spatial-block validation split, retrain, compare with `eval_bats.py` vs v2.
+3. E. serotinus is data/range-limited (not loss): broaden its eval coverage / records rather than raising the multiplier.
+4. Optional: rebase `retrain/bat-fix` onto post-#18 upstream main for soft-target/autotune infra (ubiquitous injection OFF for clean bat A/B); ONNX-export v2; consider a bat-fix recipe PR.
