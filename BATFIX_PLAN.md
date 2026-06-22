@@ -46,6 +46,8 @@ v3.0.2 floor of 0.002-0.016 (6x-59x). Birds unaffected (top species 0.88-0.93).
 - Trained model_scale 0.75, batch 8192, early-stopped, best GeoScore 0.4965.
 - `eval_bats.py`: objective bat scorecard harness for A/B'ing experiments.
 - GPU target-build (COO scatter): ~4x faster training loop, targets bit-identical.
+- Per-class loss multiplier (`--class_loss_weight`): mammalia=6.0 retrain beats
+  the baseline on GeoScore, bat presence, and bird anchor. Shipped as v2.
 
 ## Data
 Two GBIF SIMPLE_CSV downloads: the non-Aves classes
@@ -60,9 +62,19 @@ thousands of georeferenced records each.
 - [ ] Spatial-block validation split (current random split leaks via spatial autocorrelation, inflating GeoScore)
 
 ### Tier 1 - quality / push the laggard
-- [ ] Per-class loss multiplier at the LOSS level (e.g. `--class_loss_weight mammalia=8`). Never via the target-value channel (that approach backfired and collapsed bats).
+- [x] Per-class loss multiplier at the LOSS level (`--class_loss_weight`, e.g.
+  "mammalia=6.0"; never the target-value channel). Retrained with
+  `mammalia=6.0` (879 mammal species boosted). Net improvement on every
+  headline metric vs the un-weighted baseline: GeoScore 0.4965 -> 0.5080, bat
+  presence_mean 0.193 -> 0.213, bird anchor 0.773 -> 0.817 (no regression),
+  geographic contrast still ~0 (no decalibration). Per-bat deltas mostly
+  positive (V. murinus +0.061, Nyctalus +0.048); one mild regressor
+  (Plecotus -0.021, still 0.236). Recommended training flag going forward.
 - [ ] Class-aware `min_obs` (lower threshold for mammals)
-- [ ] Investigate E. serotinus / E. nilssonii range coverage vs expectation
+- [ ] E. serotinus stays ~0.043 even at 6x loss weight -> its weakness is
+  data/range coverage (southern species, sparse + northern-panel bias), NOT
+  loss weighting. Fix via data (broaden range eval / more southern records),
+  not a bigger multiplier.
 
 ### Tier 2 - throughput
 - [x] Build the dense target matrix on the GPU via sparse COO scatter. Profiling
