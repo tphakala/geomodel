@@ -289,6 +289,10 @@ class Trainer:
         self.best_geoscore = 0.0
         self.current_epoch = 0
         self._epochs_no_improve = 0
+        # Fixed GeoScore component set for this run, populated at train() start.
+        # When set, compute_geoscore() uses a constant denominator so the metric
+        # is comparable across epochs (see _geoscore_component_keys / Bug B fix).
+        self._geoscore_keys: Optional[List[str]] = None
 
     # -- single epoch -----------------------------------------------------
 
@@ -615,8 +619,10 @@ class Trainer:
             valid_aps = [v for v in wl_aps.values() if not math.isnan(v)]
             metrics['watchlist_mean_ap'] = sum(valid_aps) / max(len(valid_aps), 1) if valid_aps else float('nan')
 
-        # GeoScore composite metric
-        metrics['geoscore'] = compute_geoscore(metrics)
+        # GeoScore composite metric. During training self._geoscore_keys pins a
+        # constant denominator (Bug B); falls back to renormalizing when unset
+        # (e.g. validate() called standalone or before train() begins).
+        metrics['geoscore'] = compute_geoscore(metrics, self._geoscore_keys)
 
         return metrics
 
@@ -684,6 +690,23 @@ class Trainer:
 
     # -- main loop --------------------------------------------------------
 
+    def _geoscore_component_keys(self) -> List[str]:
+        """Fixed GeoScore component set for this run (see Bug B fix).
+
+        Components expected every validation epoch given the run config; used to
+        give compute_geoscore() a constant denominator. ``holdout_map`` is
+        included only when a holdout loader is configured (it is then evaluated
+        every validation epoch), and ``watchlist_mean_ap`` only when a watchlist
+        is configured.
+        """
+        keys = ['map', 'f1_10', 'list_ratio_10',
+                'map_density_ratio', 'pred_density_corr']
+        if self.watchlist_indices:
+            keys.append('watchlist_mean_ap')
+        if self.holdout_loader is not None:
+            keys.append('holdout_map')
+        return keys
+
     def train(self, train_loader: DataLoader, val_loader: DataLoader,
               num_epochs: int, save_every: int = 5):
         """Main training loop with checkpointing, LR scheduling, and early stopping.
@@ -703,6 +726,18 @@ class Trainer:
             print(f"  Early stopping patience: {self.patience}")
         print(f"  Train: {len(train_loader.dataset):,} samples  |  Val: {len(val_loader.dataset):,} samples")
         print(f"  Batch size: {train_loader.batch_size}  |  Batches/epoch: {len(train_loader)}\n")
+
+        # Bug B fix: pin the GeoScore component set for the whole run so the
+        # denominator is constant and best-checkpoint selection compares scores
+        # computed over the same components every epoch.  holdout_map is
+        # included iff a holdout loader exists (it is then evaluated every
+        # validation epoch); watchlist_mean_ap iff a watchlist is configured.
+        # Core map/F1/ratio/density components are always expected; a density
+        # metric that is NaN on a given epoch contributes 0 rather than shrinking
+        # the denominator.
+        self._geoscore_keys = self._geoscore_component_keys()
+        print(f"  GeoScore components ({len(self._geoscore_keys)}): "
+              f"{', '.join(self._geoscore_keys)}")
 
         start_epoch = self.current_epoch
         try:
@@ -755,8 +790,9 @@ class Trainer:
                         if hk in self.history:
                             self.history[hk].append(holdout_m.get(k, float('nan')))
                     # Inject holdout mAP into val metrics and recompute GeoScore
+                    # over the same fixed component set (Bug B).
                     val_m['holdout_map'] = holdout_m.get('map', float('nan'))
-                    val_m['geoscore'] = compute_geoscore(val_m)
+                    val_m['geoscore'] = compute_geoscore(val_m, self._geoscore_keys)
                     self.history['val_geoscore'][-1] = val_m['geoscore']
 
                 _hab_t = train_m.get('habitat_loss', float('nan'))
@@ -815,6 +851,17 @@ class Trainer:
         except KeyboardInterrupt:
             print(f"\n\nInterrupted at epoch {self.current_epoch + 1} \u2014 saving checkpoint and history...")
             self.save_checkpoint(is_best=False)
+
+        # Bug A fix: the training loop leaves self.model holding the LAST epoch's
+        # weights, but the best weights live only on disk in checkpoint_best.pt.
+        # Restore them so anything that exports/evaluates trainer.model in memory
+        # (e.g. convert.py right after training) uses the best, not overfit-last,
+        # weights.
+        best_path = self.checkpoint_dir / 'checkpoint_best.pt'
+        if best_path.exists():
+            ckpt = torch.load(best_path, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(ckpt['model_state_dict'])
+            print(f"Restored best checkpoint (GeoScore: {self.best_geoscore:.4f}) into model")
 
         # Save final history
         with open(self.checkpoint_dir / 'training_history.json', 'w') as f:
