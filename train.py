@@ -446,6 +446,14 @@ class Trainer:
         # Each entry holds (scores, labels) lists to compute column-wise AP
         wl_scores: Dict[int, list] = {tk: [] for tk in self.watchlist_indices}
         wl_labels: Dict[int, list] = {tk: [] for tk in self.watchlist_indices}
+        # Pre-build the watchlist column index tensor once so we can gather just
+        # those columns on the GPU per batch, instead of copying the full
+        # (B, n_species) probs/labels to host every batch (the latter dominated
+        # validation time: ~340 MB x n_batches of pointless H2D traffic).
+        _wl_tks = list(self.watchlist_indices.keys())
+        _wl_cols = (torch.tensor([self.watchlist_indices[tk] for tk in _wl_tks],
+                                 dtype=torch.long, device=self.device)
+                    if _wl_tks else None)
 
         # Density-stratified metric accumulators
         # Collect per-sample AP and obs_density for post-loop stratification
@@ -545,15 +553,15 @@ class Trainer:
                 all_density_all.append(batch_density)
 
             # --- Watchlist per-species scores ---
-            if self.watchlist_indices:
-                probs_cpu = probs.cpu()
-                labels_cpu = pos_mask.cpu()
-                for tk, idx in self.watchlist_indices.items():
-                    # .clone() detaches the 1-D slice from the full (B, n_species)
-                    # tensor — without it, the view keeps the entire parent alive
-                    # and memory grows linearly with the number of val batches.
-                    wl_scores[tk].append(probs_cpu[:, idx].clone())
-                    wl_labels[tk].append(labels_cpu[:, idx].float())
+            # Gather only the watchlist columns on the GPU, then copy the small
+            # (B, n_watchlist) slice to host — identical values to the old
+            # full-tensor .cpu(), but ~n_species/n_watchlist less H2D traffic.
+            if _wl_cols is not None:
+                wl_p = probs.index_select(1, _wl_cols).cpu()        # (B, n_wl)
+                wl_l = pos_mask.index_select(1, _wl_cols).float().cpu()
+                for j, tk in enumerate(_wl_tks):
+                    wl_scores[tk].append(wl_p[:, j].clone())
+                    wl_labels[tk].append(wl_l[:, j].clone())
 
         # F1/precision/recall from micro-averaged TP/FP/FN per threshold
         def _f1(tp, fp, fn):
